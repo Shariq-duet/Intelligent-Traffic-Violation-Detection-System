@@ -26,10 +26,10 @@ VEHICLE_CLASSES = [1, 2, 3, 4, 5]
 
 # SPEED OPTIMIZATIONS AND FLAGS
 SPEED_OPTIMIZATIONS = {
-    "frame_skip": 2,               # Process every Nth frame (e.g., 2 -> process frames where frame_count % 2 == 0)
+    "frame_skip": int(os.environ.get("FRAME_SKIP", "4")),  # Process every Nth frame (default: 4 for 2x speed)
     "resize_ratio": 0.4,           # Resize frames to 40% for detection speed (set to 1.0 to disable)
     "disable_csv_logging": False,  # If True, CSV logging is disabled
-    "disable_video_output": False, # If True, won't write an output video
+    "disable_video_output": os.environ.get("DISABLE_VIDEO_OUTPUT", "1") == "1", # If True, won't write an output video
     "disable_display": True,       # If True, won't show preview window
     "roi_only_detection": False,   # If True, perform detection on ROI crop only
     "csv_flush_interval": 50       # Flush CSV every N processed frames

@@ -5,51 +5,87 @@ import csv
 import re
 import logging
 import numpy as np
+from collections import Counter
 from paddleocr import PaddleOCR
 
-# Fix Windows console encoding for Unicode/emojis
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ==========================================
-# 🗂️ CONFIGURATION
+# CONFIGURATION
 # ==========================================
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/cropped_photos"))
 OUTPUT_CSV = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/master_violation_log.csv"))
 os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
 
-# 🛠️ DEBUG TOGGLE: Save processed images named after detected text
 SAVE_DEBUG_IMAGES = False
 DEBUG_OUTPUT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/debug_plates_check"))
+MIN_OCR_CONF = 0.55                  # Reject low-confidence OCR hallucinations
 
-# Disable Paddle Logging
 logging.getLogger("ppocr").setLevel(logging.ERROR)
 
+HEADER_NOISE_WORDS = {
+    "SINDH", "PUNJAB", "ISLAMABAD", "ICT", "KPK", "BALOCHISTAN",
+    "PAKISTAN", "GOVT", "GOVERNMENT", "APPLIED", "FOR", "AFR", "ETD"
+}
+
+
 # ==========================================
-# 🧠 PAKISTANI LOGIC LAYER
+# PAKISTANI / SINDH REGISTRATION LOGIC
 # ==========================================
-def apply_pakistan_correction(text):
-    if not isinstance(text, str) or not text:
+def is_valid_pakistani_plate(plate_text):
+    """
+    Validates Pakistani & Sindh series formats:
+      - Legacy / standard 4-wheelers: AAA-123, AA-1234 (e.g. APS121, JZ7855, BQP291)
+      - Sindh 2026 CNIC series 4-wheelers: AAAA-123 (e.g. AAKT921)
+      - Motorcycles & 3-wheelers: AAA-1234, AA-1234, AAA-123
+    """
+    if not plate_text:
+        return False
+    return bool(re.match(r"^[A-Z]{2,4}\d{1,4}$", plate_text))
+
+
+def apply_pakistan_correction(raw_text):
+    if not isinstance(raw_text, str) or not raw_text:
         return ""
 
-    # Rule 0: Remove Border Noise
-    if len(text) > 6 and text[-1] in ['1', 'I', '|', 'l', ']', ')']:
-        text = text[:-1]
-    
-    # Rule 1: Clean (Keep Hyphens for splitting, then remove later)
-    text = re.sub(r'[^A-Z0-9-]', '', text.upper())
+    # Tokenize and drop provincial / non-registration header words
+    raw_tokens = re.findall(r"[A-Z0-9-]+", raw_text.upper())
+    cleaned_tokens = []
+    for tok in raw_tokens:
+        stripped = tok.strip("-")
+        if not stripped or stripped in HEADER_NOISE_WORDS:
+            continue
+        cleaned_tokens.append(stripped)
 
-    # Rule 2: Split Alpha/Numeric
+    text = "".join(cleaned_tokens)
+    text = re.sub(r"[^A-Z0-9-]", "", text)
+    if not text:
+        return ""
+
+    # Remove accidental leading SINDH/ICT concatenation if glued to plate letters
+    for prefix in ("SINDH", "PUNJAB", "GOVT"):
+        if text.startswith(prefix) and len(text) > len(prefix) + 3:
+            text = text[len(prefix):]
+
+    # Split Alpha / Numeric blocks
     if "-" in text:
-        parts = text.split('-')
-        alpha_part = parts[0]
-        num_part = parts[1] if len(parts) > 1 else ""
+        parts = [p for p in text.split("-") if p]
+        if len(parts) >= 2:
+            alpha_part = parts[0]
+            num_part = "".join(parts[1:])
+        else:
+            alpha_part, num_part = parts[0], ""
     else:
-        # Smart split based on first digit
-        match = re.search(r'\d', text)
+        # Handle leading digit-to-letter confusion (e.g. 8QP291 -> BQP291, 3VF591 -> BVF591)
+        if len(text) >= 4 and text[0] in ("8", "3", "0", "1", "5") and text[1].isalpha():
+            lead_map = {"8": "B", "3": "B", "0": "O", "1": "I", "5": "S"}
+            text = lead_map[text[0]] + text[1:]
+
+        match = re.search(r"\d", text)
         if match:
             idx = match.start()
             alpha_part = text[:idx]
@@ -57,179 +93,256 @@ def apply_pakistan_correction(text):
         else:
             alpha_part, num_part = text, ""
 
-    # Rule 3: Character Swapping
-    dict_to_letters = {'0': 'O', '1': 'I', '2': 'Z', '4': 'A', '5': 'S', '8': 'B', '6': 'G'}
-    dict_to_numbers = {'O': '0', 'I': '1', 'L': '1', 'S': '5', 'B': '8', 'A': '4', 'Z': '7', 'G': '6', 'D': '0', 'Q': '0'} 
+    dict_to_letters = {
+        "0": "O", "1": "I", "2": "Z", "3": "B",
+        "4": "A", "5": "S", "6": "G", "7": "T", "8": "B"
+    }
+    dict_to_numbers = {
+        "O": "0", "Q": "0", "D": "0",
+        "I": "1", "L": "1",
+        "Z": "2",
+        "S": "5",
+        "G": "6",
+        "T": "7",
+        "B": "8"
+    }
 
-    new_alpha = "".join([dict_to_letters.get(c, c) for c in alpha_part])
-    new_num = "".join([dict_to_numbers.get(c, c) for c in num_part])
+    new_alpha = "".join(dict_to_letters.get(c, c) for c in alpha_part if c.isalnum())
+    new_num = "".join(dict_to_numbers.get(c, c) for c in num_part if c.isalnum())
 
-    final_text = new_alpha + new_num
-    
-    # FINAL CLEANUP: Remove any remaining hyphens for clean DB storage
-    return final_text.replace('-', '')
+    final_text = (new_alpha + new_num).replace("-", "")
+    return final_text if is_valid_pakistani_plate(final_text) else ""
+
 
 # ==========================================
-# 🖼️ PREPROCESSING & EMBLEM REMOVAL
+# IMAGE PREPROCESSING
 # ==========================================
-def remove_red_emblem(img):
+def build_ocr_variants(img):
     """
-    Automatically detects and inpaints the red/maroon provincial emblem 
-    located in the top-left section of Pakistani plates (e.g. motorcycles, rickshaws).
+    Produces two clean high-resolution views for PaddleOCR:
+      1. 2.5x Lanczos upscaled BGR (preserves natural contrast)
+      2. 2.5x CLAHE luminance-equalized BGR (recovers shaded/dirty plates)
     """
-    if img is None:
-        return None
-    h, w = img.shape[:2]
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    
-    # Red hue spans 0-18 and 160-180 in OpenCV HSV
-    lower_red1 = np.array([0, 35, 35])
-    upper_red1 = np.array([18, 255, 255])
-    lower_red2 = np.array([160, 35, 35])
-    upper_red2 = np.array([180, 255, 255])
-    
-    mask = cv2.inRange(hsv, lower_red1, upper_red1) | cv2.inRange(hsv, lower_red2, upper_red2)
-    # The emblem is strictly in top-left (left 35% width, top 55% height)
-    mask[:, int(w * 0.35):] = 0
-    mask[int(h * 0.55):, :] = 0
-    
-    # Paint over red pixels with the plate background color
-    if np.any(mask):
-        bg_color = [int(x) for x in np.median(img[int(h * 0.6):, :], axis=(0, 1))]
-        cleaned = img.copy()
-        cleaned[mask > 0] = bg_color
-        return cleaned
-    return img
+    if img is None or img.size == 0:
+        return []
+    scale = 2.5
+    w = max(64, int(img.shape[1] * scale))
+    h = max(32, int(img.shape[0] * scale))
+    up = cv2.resize(img, (w, h), interpolation=cv2.INTER_LANCZOS4)
 
-def preprocess_for_rec(img):
-    if img is None: return None
-    # 1. Strip red emblem artifact so it doesn't get read as a letter
-    img = remove_red_emblem(img)
-    # 2. 2x upscale for clarity
-    scale = 200 
-    w = int(img.shape[1] * scale / 100)
-    h = int(img.shape[0] * scale / 100)
-    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_CUBIC)
-    return img
+    lab = cv2.cvtColor(up, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+    l_eq = clahe.apply(l_ch)
+    eq_bgr = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    return [up, eq_bgr]
+
 
 # ==========================================
-# 💾 DEBUG FUNCTION (New)
+# VERSION-SAFE PADDLEOCR INITIALIZATION & TWO-LINE PARSER
 # ==========================================
+def init_paddle_ocr():
+    """
+    Initializes PaddleOCR with text detection enabled (det=True) across both
+    PaddleOCR 2.x and 3.x APIs so 2-line Pakistani plates are not squashed.
+    """
+    for kwargs in (
+        {"lang": "en", "det": True, "use_angle_cls": False, "show_log": False},
+        {"lang": "en", "use_doc_orientation_classify": False, "use_doc_unwarping": False, "use_textline_orientation": False},
+        {"lang": "en"},
+    ):
+        try:
+            return PaddleOCR(**kwargs)
+        except Exception:
+            continue
+    return PaddleOCR()
+
+
+def extract_sorted_lines(ocr, img):
+    """
+    Runs text detection + recognition and sorts boxes top-to-bottom (row clustering),
+    then left-to-right so two-line plates read [TOP LETTERS] + [BOTTOM DIGITS].
+    """
+    try:
+        result = ocr.ocr(img, cls=False)
+    except TypeError:
+        try:
+            result = ocr.ocr(img)
+        except Exception:
+            result = ocr.predict(img)
+
+    items = []  # (cx, cy, box_h, text, score)
+    if not result:
+        return "", 0.0
+
+    # Handle PaddleOCR 3.x dict / OCRResult format
+    first = result[0] if isinstance(result, list) and len(result) > 0 else result
+    if isinstance(first, dict) or hasattr(first, "keys"):
+        texts = first.get("rec_texts", []) if isinstance(first, dict) else getattr(first, "rec_texts", [])
+        scores = first.get("rec_scores", []) if isinstance(first, dict) else getattr(first, "rec_scores", [])
+        polys = first.get("rec_polys", first.get("dt_polys", [])) if isinstance(first, dict) else getattr(first, "rec_polys", [])
+        for idx, txt in enumerate(texts):
+            sc = float(scores[idx]) if idx < len(scores) else 0.0
+            if idx < len(polys) and len(polys[idx]) >= 4:
+                pts = np.array(polys[idx], dtype=np.float32)
+                cx = float(np.mean(pts[:, 0]))
+                cy = float(np.mean(pts[:, 1]))
+                bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+            else:
+                cx, cy, bh = float(idx * 50), 0.0, 20.0
+            items.append((cx, cy, max(1.0, bh), str(txt), sc))
+    else:
+        # Handle PaddleOCR 2.x nested [[[box_pts, (text, score)], ...]]
+        lines = first if (isinstance(first, list) and len(first) > 0 and isinstance(first[0], list)) else result
+        for entry in lines:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            box_pts, rec = entry[0], entry[1]
+            if not isinstance(rec, (list, tuple)) or len(rec) < 2:
+                continue
+            txt, sc = str(rec[0]), float(rec[1])
+            pts = np.array(box_pts, dtype=np.float32)
+            cx = float(np.mean(pts[:, 0]))
+            cy = float(np.mean(pts[:, 1]))
+            bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+            items.append((cx, cy, max(1.0, bh), txt, sc))
+
+    if not items:
+        return "", 0.0
+
+    # Cluster into top/bottom rows based on vertical center proximity
+    median_h = float(np.median([it[2] for it in items]))
+    row_tol = max(10.0, median_h * 0.55)
+    items.sort(key=lambda x: x[1])
+
+    rows = []
+    for it in items:
+        placed = False
+        for row in rows:
+            row_cy = float(np.mean([r[1] for r in row]))
+            if abs(it[1] - row_cy) <= row_tol:
+                row.append(it)
+                placed = True
+                break
+        if not placed:
+            rows.append([it])
+
+    rows.sort(key=lambda r: float(np.mean([x[1] for x in r])))
+    ordered_texts = []
+    valid_scores = []
+    for row in rows:
+        row.sort(key=lambda x: x[0])
+        for _, _, _, txt, sc in row:
+            tok_clean = re.sub(r"[^A-Z0-9]", "", txt.upper())
+            if tok_clean in HEADER_NOISE_WORDS:
+                continue
+            ordered_texts.append(txt)
+            valid_scores.append(sc)
+
+    if not ordered_texts:
+        return "", 0.0
+
+    mean_score = float(np.mean(valid_scores)) if valid_scores else 0.0
+    return " ".join(ordered_texts), mean_score
+
+
 def save_verification_image(img, text, v_id):
-    """
-    Saves the processed image with the detected text as the filename.
-    Format: [PlateNumber]_[VehicleID].jpg
-    """
     if not SAVE_DEBUG_IMAGES or img is None:
         return
+    os.makedirs(DEBUG_OUTPUT_DIR, exist_ok=True)
+    safe_text = re.sub(r"[^\w\-]", "", text) or "Unknown"
+    cv2.imwrite(os.path.join(DEBUG_OUTPUT_DIR, f"{safe_text}_{v_id}.jpg"), img)
 
-    if not os.path.exists(DEBUG_OUTPUT_DIR):
-        os.makedirs(DEBUG_OUTPUT_DIR)
-        print(f"📂 Created Debug Folder: {DEBUG_OUTPUT_DIR}")
-
-    # Clean text for filename (remove illegal chars)
-    safe_text = re.sub(r'[^\w\-]', '', text)
-    if not safe_text: safe_text = "Unknown"
-
-    filename = f"{safe_text}_{v_id}.jpg"
-    save_path = os.path.join(DEBUG_OUTPUT_DIR, filename)
-    
-    cv2.imwrite(save_path, img)
 
 def main():
-    print(f"🚀 Starting Final Plate Reading (PaddleOCR)...")
-    print(f"📂 Reading from: {BASE_DIR}")
-    print(f"💾 Saving to: {OUTPUT_CSV}")
+    print("Starting Multi-Crop Two-Line Plate Reading (PaddleOCR det=True)...")
+    print(f"Reading from: {BASE_DIR}")
+    print(f"Saving to   : {OUTPUT_CSV}")
 
-    if SAVE_DEBUG_IMAGES:
-        print(f"📸 Debug Images will be saved to: {DEBUG_OUTPUT_DIR}")
-
-    # Init Paddle (Stable Config)
-    try:
-        ocr = PaddleOCR(lang='en', det=False, use_angle_cls=False, show_log=False)
-    except:
-        ocr = PaddleOCR(lang='en', det=False, use_textline_orientation=False)
+    ocr = init_paddle_ocr()
 
     headers = [
-        "Vehicle_ID", "Category", "Plate_Number", "Plate_Confidence", 
+        "Vehicle_ID", "Category", "Plate_Number", "Plate_Confidence",
         "Helmet_Status", "Seatbelt_Status", "Phone_Status", "Plate_Image_Path"
     ]
 
-    with open(OUTPUT_CSV, mode='w', newline='') as f:
+    with open(OUTPUT_CSV, mode="w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
         total_read = 0
 
-        # Traverse folders
-        for category in os.listdir(BASE_DIR):
+        for category in sorted(os.listdir(BASE_DIR)):
             cat_path = os.path.join(BASE_DIR, category)
-            if not os.path.isdir(cat_path): continue
-            
+            if not os.path.isdir(cat_path):
+                continue
+
             print(f"\n--- Category: {category} ---")
 
             for vehicle_id in sorted(os.listdir(cat_path)):
                 vehicle_path = os.path.join(cat_path, vehicle_id)
-                plate_image_path = os.path.join(vehicle_path, "BEST_PLATE_CROP.jpg")
+                if not os.path.isdir(vehicle_path):
+                    continue
 
-                # Defaults
+                # Gather BEST_PLATE_CROP.jpg + PLATE_CAND_2/3.jpg
+                cand_files = []
+                primary_crop = os.path.join(vehicle_path, "BEST_PLATE_CROP.jpg")
+                if os.path.exists(primary_crop):
+                    cand_files.append(primary_crop)
+                for fn in sorted(os.listdir(vehicle_path)):
+                    if fn.startswith("PLATE_CAND_") and fn.lower().endswith((".jpg", ".png", ".jpeg")):
+                        cand_files.append(os.path.join(vehicle_path, fn))
+
                 plate_text = "Unknown"
                 plate_conf = "0.00"
-                
-                if os.path.exists(plate_image_path):
-                    img = cv2.imread(plate_image_path)
-                    processed = preprocess_for_rec(img)
-                    
-                    try:
-                        result = ocr.ocr(processed)
-                        
-                        # Universal Parser
-                        raw_text = ""
-                        current_conf = 0.0
-                        
-                        if result:
-                            stack = [result]
-                            while stack:
-                                current = stack.pop(0)
-                                if isinstance(current, list):
-                                    stack.extend(current)
-                                elif isinstance(current, tuple) and len(current) == 2:
-                                    if isinstance(current[0], str):
-                                        raw_text += current[0]
-                                        current_conf = current[1]
+                chosen_crop_path = primary_crop if os.path.exists(primary_crop) else ""
 
-                        # Apply Logic
-                        final_text = apply_pakistan_correction(raw_text)
+                if cand_files:
+                    vote_weights = Counter()
+                    best_conf_by_plate = {}
+                    best_path_by_plate = {}
+                    best_vis_by_plate = {}
 
-                        if len(final_text) >= 3:
-                            plate_text = final_text
-                            plate_conf = f"{current_conf:.2f}"
-                            print(f"  ✅ ID {vehicle_id}: {plate_text} (Conf: {plate_conf})")
-                            
-                            # 📸 SAVE DEBUG IMAGE HERE
-                            save_verification_image(processed, plate_text, vehicle_id)
-                            
-                            total_read += 1
-                        else:
-                            print(f"  ⚠️ ID {vehicle_id}: Read '{raw_text}' -> Filtered (Too short)")
-                            
-                    except Exception as e:
-                        print(f"  ❌ ID {vehicle_id}: Error {e}")
+                    for cpath in cand_files:
+                        img = cv2.imread(cpath)
+                        if img is None:
+                            continue
+                        for variant in build_ocr_variants(img):
+                            try:
+                                raw_text, sc = extract_sorted_lines(ocr, variant)
+                                final_text = apply_pakistan_correction(raw_text)
+                                if final_text and sc >= MIN_OCR_CONF:
+                                    vote_weights[final_text] += sc
+                                    if sc > best_conf_by_plate.get(final_text, -1.0):
+                                        best_conf_by_plate[final_text] = sc
+                                        best_path_by_plate[final_text] = cpath
+                                        best_vis_by_plate[final_text] = variant
+                            except Exception:
+                                continue
+
+                    if vote_weights:
+                        winner_plate = vote_weights.most_common(1)[0][0]
+                        winner_conf = best_conf_by_plate[winner_plate]
+                        chosen_crop_path = best_path_by_plate[winner_plate]
+                        plate_text = winner_plate
+                        plate_conf = f"{winner_conf:.2f}"
+                        total_read += 1
+                        print(f"  [OK] {vehicle_id}: {plate_text} (Conf: {plate_conf})")
+                        save_verification_image(best_vis_by_plate[winner_plate], plate_text, vehicle_id)
+                    else:
+                        print(f"  [--] {vehicle_id}: Unreadable or below {MIN_OCR_CONF:.2f} confidence threshold")
                 else:
-                    print(f"  ⏭️ ID {vehicle_id}: No plate crop.")
+                    print(f"  [..] {vehicle_id}: No plate crop.")
 
-                # Write to CSV
                 writer.writerow([
-                    vehicle_id, category, plate_text, plate_conf, 
-                    "Pending", "Pending", "Pending", plate_image_path
+                    vehicle_id, category, plate_text, plate_conf,
+                    "Pending", "Pending", "Pending", chosen_crop_path
                 ])
 
-    print("\n" + "="*50)
-    print(f"🎉 MASTER CSV CREATED: {OUTPUT_CSV}")
-    print(f"Total Plates Read: {total_read}")
-    if SAVE_DEBUG_IMAGES:
-        print(f"🖼️  Check '{DEBUG_OUTPUT_DIR}' to verify plate readings!")
-    print("🌐 View visual plate & violation dashboard: python scripts/plate_visualizer.py")
-    print("="*50)
+    print("\n" + "=" * 54)
+    print(f"MASTER CSV CREATED: {OUTPUT_CSV}")
+    print(f"Total Valid Plates Read: {total_read}")
+    print("=" * 54)
+
 
 if __name__ == "__main__":
     main()

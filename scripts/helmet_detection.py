@@ -13,7 +13,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 # -------------------------
 # PATHS
 # -------------------------
-MODEL_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, "../models/helmet.pt"))
+MODEL_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, "../Models/helmet.pt"))
 BASE_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/cropped_photos"))
 OUTPUT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/helmet_results"))
 CSV_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/helmet_results.csv"))

@@ -1,0 +1,53 @@
+# Mapping of moved files to their original paths
+# Moved on 2026-11-19
+
+# Step 2: Windscreen study
+scripts/windscreen_state.py -> tools/windscreen_study/windscreen_state.py
+scripts/windscreen_classification.py -> tools/windscreen_study/windscreen_classification.py
+scripts/windscreen_labeller.py -> tools/windscreen_study/windscreen_labeller.py
+scripts/derive_track_labels.py -> tools/windscreen_study/derive_track_labels.py
+tests/test_windscreen_state.py -> tools/windscreen_study/test_windscreen_state.py
+tests/test_labeller_and_aggregation.py -> tools/windscreen_study/test_labeller_and_aggregation.py
+
+# Step 3: Standalone runners and superseded batch scripts
+scripts/pipeline_rickshaw_overloading_batch.py -> tools/pipeline_rickshaw_overloading_batch.py
+scripts/pipeline_triple_riding_batch.py -> tools/pipeline_triple_riding_batch.py
+scripts/run_rickshaw_overloading_all_videos.py -> tools/run_rickshaw_overloading_all_videos.py
+scripts/run_evening_object_detection.py -> tools/run_evening_object_detection.py
+scripts/run_clean_rickshaw_pipeline.py -> tools/run_clean_rickshaw_pipeline.py
+scripts/run_bike_overloading_all_crops.py -> tools/run_bike_overloading_all_crops.py
+
+# Step 3: Visualizer and report builders
+scripts/build_raw_rickshaw_visualizer.py -> tools/build_raw_rickshaw_visualizer.py
+scripts/rebuild_pure_seatbelt_visualizer.py -> tools/rebuild_pure_seatbelt_visualizer.py
+scripts/build_full_audit_visualizers.py -> tools/build_full_audit_visualizers.py
+scripts/challan_audit_visualizer.py -> tools/challan_audit_visualizer.py
+scripts/model_audit_visualizer.py -> tools/model_audit_visualizer.py
+scripts/generate_plate_comparison_html.py -> tools/generate_plate_comparison_html.py
+scripts/generate_seatbelt_gated_visualizer.py -> tools/generate_seatbelt_gated_visualizer.py
+scripts/upgrade_helmet_seatbelt_visualizers.py -> tools/upgrade_helmet_seatbelt_visualizers.py
+scripts/update_seatbelt_visualizer_active.py -> tools/update_seatbelt_visualizer_active.py
+scripts/update_triple_riding_visualizer.py -> tools/update_triple_riding_visualizer.py
+scripts/annotate_helmet_and_seatbelt_crops.py -> tools/annotate_helmet_and_seatbelt_crops.py
+
+# Step 3: Label Studio and Kaggle helpers
+scripts/batch_dataset_builder.py -> tools/batch_dataset_builder.py
+scripts/batch_dataset_extractor.py -> tools/batch_dataset_extractor.py
+scripts/build_kaggle_helmet_dataset.py -> tools/build_kaggle_helmet_dataset.py
+scripts/build_kaggle_plate_dataset.py -> tools/build_kaggle_plate_dataset.py
+scripts/extract_helmet_dataset.py -> tools/extract_helmet_dataset.py
+scripts/extract_seatbelt_dataset.py -> tools/extract_seatbelt_dataset.py
+scripts/prelabel_datasets_label_studio.py -> tools/prelabel_datasets_label_studio.py
+scripts/prelabel_plates_label_studio.py -> tools/prelabel_plates_label_studio.py
+
+# Step 3: Benchmarks and experiments
+scripts/benchmark_plate_models.py -> tools/benchmark_plate_models.py
+scripts/benchmark_shutter_vs_normal.py -> tools/benchmark_shutter_vs_normal.py
+scripts/generate_helmet_predictions_and_gallery.py -> tools/generate_helmet_predictions_and_gallery.py
+scripts/verify_phase_a.py -> tools/verify_phase_a.py
+
+# Step 3: Scratch files
+scripts/test_rickshaw_clean.py -> tools/test_rickshaw_clean.py
+scripts/plate_summary.py -> tools/plate_summary.py
+scripts/debug_env.py -> tools/debug_env.py
+scripts/plate_visulizer.py -> tools/plate_visulizer.py

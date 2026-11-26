@@ -1,6 +1,7 @@
 import cv2
 import os
 import sys
+import re
 import pandas as pd
 
 # Fix Windows console encoding for Unicode/emojis
@@ -16,6 +17,10 @@ PROJECT_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, ".."))
 VIDEO_PATH = os.environ.get("VIDEO_PATH", os.path.join(PROJECT_ROOT, "input", "test2.mp4"))
 CSV_PATH = os.path.join(PROJECT_ROOT, "output", "vehicle_positions.csv")
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output", "cropped_photos")
+
+# Derive unique video prefix to prevent ID collision across multiple videos
+VIDEO_STEM = os.path.splitext(os.path.basename(VIDEO_PATH))[0]
+VIDEO_PREFIX = os.environ.get("VIDEO_PREFIX", re.sub(r'[^a-zA-Z0-9]+', '_', VIDEO_STEM).strip('_'))
 # --- Setup ---
 df = pd.read_csv(CSV_PATH)
 cap = cv2.VideoCapture(VIDEO_PATH)
@@ -310,9 +315,10 @@ while True:
         if crop.size == 0:
             continue
 
-        # --- Save inside category folder with ID subfolder ---
+        # --- Save inside category folder with unique ID subfolder ---
         category_dir = get_category_dir(vehicle_category)
-        id_dir = os.path.join(category_dir, f"id_{track_id:03d}")
+        id_folder_name = f"id_{VIDEO_PREFIX}_{track_id:03d}" if VIDEO_PREFIX else f"id_{track_id:03d}"
+        id_dir = os.path.join(category_dir, id_folder_name)
         os.makedirs(id_dir, exist_ok=True)
 
         # Get vehicle type name for filename
@@ -330,7 +336,7 @@ while True:
             zone_counts[track_id][zone_index] += 1
             
             crop_metadata_records.append({
-                "vehicle_id": track_id,
+                "vehicle_id": id_folder_name,
                 "filename": clean_filename,
                 "frame_idx": frame_idx,
                 "class_id": class_id,
@@ -408,7 +414,11 @@ for cat_name, label in [("bike", "Bikes/Motorcycles"), ("rickshaw", "Rickshaws")
 # Save crop metadata for downstream occlusion filtering
 if crop_metadata_records:
     metadata_path = os.path.normpath(os.path.join(OUTPUT_DIR, "..", "crop_metadata.csv"))
-    pd.DataFrame(crop_metadata_records).to_csv(metadata_path, index=False)
+    df_new_meta = pd.DataFrame(crop_metadata_records)
+    if os.path.exists(metadata_path):
+        df_new_meta.to_csv(metadata_path, mode="a", header=False, index=False)
+    else:
+        df_new_meta.to_csv(metadata_path, index=False)
     print(f"💾 Crop metadata saved to: {metadata_path}")
 
 cap.release()
