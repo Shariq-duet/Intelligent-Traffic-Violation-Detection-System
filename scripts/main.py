@@ -19,18 +19,18 @@ if hasattr(sys.stderr, "reconfigure"):
 # ============================================
 
 # Toggle individual steps here (set to False to skip)
-ENABLE_OBJECT_DETECTION = True     # 1) object_detection.py  (runs per video)
-ENABLE_CROPPING = True             # 2) detected_photos_crop.py (runs per video)
-ENABLE_BEST_SS = True              # 3) best_SS.py
-ENABLE_LICENSE_PLATE_DETECTOR = True   # 4) license_plate_detector.py
-ENABLE_PLATE_READING = True         # 5) plate_reader.py
-ENABLE_SEATBELT_DETECTION = True      # 6) seatbelt_detection.py
-ENABLE_HELMET_DETECTION = True     # 7) helmet_detection.py
-ENABLE_RED_LIGHT = False            # 8) red_light.py
-ENABLE_VEHICLE_CLOSENESS = False   # 9) vehicle_closeness.py (distance)
-ENABLE_PHONE_DETECTION = False     # 10) phone_detection.py (image-based, interactive)
-ENABLE_CONSOLIDATION = True        # 11) consolidate_results.py
-ENABLE_VISUALIZER = True           # 12) plate_visualizer.py
+ENABLE_OBJECT_DETECTION = True       # 1) object_detection.py  (runs per video)
+ENABLE_CROPPING = True                  # 2) detected_photos_crop.py (runs per video)
+ENABLE_BEST_SS = True                   # 3) best_SS.py
+ENABLE_LICENSE_PLATE_DETECTOR = True    # 4) license_plate_detector.py
+ENABLE_PLATE_READING = True             # 5) plate_reader.py
+ENABLE_SEATBELT_DETECTION = True        # 6) seatbelt_detection_2.py (or seatbelt_detection.py)
+ENABLE_HELMET_AND_OVERLOADING = True    # 7) helmet_and_overloading.py (merged single-pass)
+ENABLE_RED_LIGHT = False                # 8) red_light.py
+ENABLE_VEHICLE_CLOSENESS = False        # 9) vehicle_closeness.py (distance)
+ENABLE_PHONE_DETECTION = False          # 10) phone_detection.py (image-based, interactive)
+ENABLE_CONSOLIDATION = True             # 11) consolidate_results.py
+ENABLE_VISUALIZER = False               # 12) plate_visualizer.py (disabled so Phase 3 doesn't block)
 
 # ─── Auto multi-video: set to None to process all *.mp4 in input/ ─────────────
 # Or set to a single path string, e.g. "input/test3 Front.mp4", to run just one.
@@ -44,12 +44,13 @@ OUTPUT_MAP = {
     "best_SS.py": "../output/cropped_photos/**/BEST.jpg",
     "license_plate_detector.py": "../output/cropped_photos/**/BEST_PLATE_CROP.jpg",
     "plate_reader.py": "../output/master_violation_log.csv",
-    "seatbelt_detection.py": "../output/seatbelt_results.csv",
-    "helmet_detection.py": "../output/helmet_results.csv",
+    "seatbelt_detection_2.py": "../output/seatbelt_results.csv",
+    "helmet_and_overloading.py": "../output/helmet_results.csv + overloading_results.csv",
     "red_light.py": "../output/redlight_out.mp4",
     "vehicle_closeness.py": "../output/vehicle_closeness_check/violations.csv",
-    "phone_detection.py": "C:/Users/syedm/OneDrive/Documents/Traffic Violation System/phone_detection_test/phone_detection_results.csv",
+    "phone_detection.py": "../output/phone_detection_results.csv",
     "consolidate_results.py": "../output/final_consolidated_violations.csv",
+    "build_echallan_visualizer.py": "../output/echallan_dashboard.html",
 }
 
 
@@ -60,7 +61,6 @@ def _collect_videos() -> list:
     input_dir = os.path.join(project_root, "input")
 
     if SINGLE_VIDEO_PATH:
-        # Single-video override — resolve relative to project root
         p = SINGLE_VIDEO_PATH if os.path.isabs(SINGLE_VIDEO_PATH) \
             else os.path.join(project_root, SINGLE_VIDEO_PATH)
         if os.path.exists(p):
@@ -80,6 +80,15 @@ def _collect_videos() -> list:
                 videos.append(v)
     videos.sort()
     return videos
+
+
+def resolve_preferred_script(scripts_dir: str, preferred: str, fallback: str = None) -> str:
+    """Returns preferred script filename if present in scripts_dir, else fallback."""
+    if os.path.exists(os.path.join(scripts_dir, preferred)):
+        return preferred
+    if fallback and os.path.exists(os.path.join(scripts_dir, fallback)):
+        return fallback
+    return preferred
 
 
 def run_script(label: str, filename: str, enabled: bool = True,
@@ -113,7 +122,7 @@ def run_script(label: str, filename: str, enabled: bool = True,
         print(f"✅ Finished: {label}")
     except subprocess.CalledProcessError as e:
         print(f"❌ {label} failed with exit code {e.returncode}")
-    except Exception as e:  # pragma: no cover - defensive
+    except Exception as e:
         print(f"❌ {label} failed with unexpected error: {e}")
 
 
@@ -133,7 +142,7 @@ def write_run_summary(start_time: datetime, end_time: datetime) -> None:
     ]
 
     for script, out_path in OUTPUT_MAP.items():
-        lines.append(f"- {script:25s} -> {out_path}")
+        lines.append(f"- {script:28s} -> {out_path}")
 
     lines.append("")
     lines.append("Note: Files are only created if the corresponding script ran successfully.")
@@ -150,8 +159,9 @@ def main() -> None:
     output_dir = os.path.join(project_root, "output")
     start_time = datetime.now()
 
-    # ── Discover videos ───────────────────────────────────────────────
     videos = _collect_videos()
+    seatbelt_script = resolve_preferred_script(scripts_dir, "seatbelt_detection_2.py", "seatbelt_detection.py")
+    helmet_overload_script = resolve_preferred_script(scripts_dir, "helmet_and_overloading.py", "helmet_detection.py")
 
     print("=" * 70)
     print("🚦 Intelligent Traffic Violation Detection - Main Pipeline")
@@ -164,24 +174,24 @@ def main() -> None:
         print(f"  {i:2d}. {os.path.basename(v)}")
     print("")
     print("Step toggles:")
-    print(f"  Object detection      : {ENABLE_OBJECT_DETECTION}  (per video)")
-    print(f"  Cropping              : {ENABLE_CROPPING}  (per video)")
-    print(f"  Best screenshot (BEST): {ENABLE_BEST_SS}")
-    print(f"  License Plate Detector: {ENABLE_LICENSE_PLATE_DETECTOR}")
-    print(f"  Plate reading         : {ENABLE_PLATE_READING}")
-    print(f"  Seatbelt detection    : {ENABLE_SEATBELT_DETECTION}")
-    print(f"  Helmet detection      : {ENABLE_HELMET_DETECTION}")
-    print(f"  Red light detection   : {ENABLE_RED_LIGHT}")
-    print(f"  Vehicle closeness     : {ENABLE_VEHICLE_CLOSENESS}")
-    print(f"  Phone detection       : {ENABLE_PHONE_DETECTION}")
-    print(f"  Consolidation         : {ENABLE_CONSOLIDATION}")
+    print(f"  Object detection         : {ENABLE_OBJECT_DETECTION}  (per video, FRAME_SKIP={os.environ.get('FRAME_SKIP', '2')})")
+    print(f"  Cropping                 : {ENABLE_CROPPING}  (per video)")
+    print(f"  Best screenshot (BEST)   : {ENABLE_BEST_SS}")
+    print(f"  License Plate Detector   : {ENABLE_LICENSE_PLATE_DETECTOR}")
+    print(f"  Plate reading            : {ENABLE_PLATE_READING}")
+    print(f"  Seatbelt detection       : {ENABLE_SEATBELT_DETECTION}  [{seatbelt_script}]")
+    print(f"  Helmet + Overloading     : {ENABLE_HELMET_AND_OVERLOADING}  [{helmet_overload_script}]")
+    print(f"  Red light detection      : {ENABLE_RED_LIGHT}")
+    print(f"  Vehicle closeness        : {ENABLE_VEHICLE_CLOSENESS}")
+    print(f"  Phone detection          : {ENABLE_PHONE_DETECTION}")
+    print(f"  Consolidation            : {ENABLE_CONSOLIDATION}")
+    print(f"  Blocking Plate Visualizer: {ENABLE_VISUALIZER}")
     print("=" * 70)
 
     if not videos:
         print("⚠️  No videos found in input/. Aborting.")
         return
 
-    # Ensure output dirs exist
     for sub in ["", "cropped_photos/Cars", "cropped_photos/Bikes_Motorcycles",
                 "cropped_photos/Rickshaws", "cropped_photos/Unknown"]:
         os.makedirs(os.path.join(output_dir, sub), exist_ok=True)
@@ -190,7 +200,6 @@ def main() -> None:
     # PHASE 1 — Per-video: detection + cropping
     # ─────────────────────────────────────────────────────────────────
     global_positions_csv = os.path.join(output_dir, "vehicle_positions.csv")
-    # Wipe stale accumulator
     if os.path.exists(global_positions_csv):
         os.remove(global_positions_csv)
 
@@ -198,19 +207,22 @@ def main() -> None:
         video_name = os.path.basename(video_path)
         video_stem = os.path.splitext(video_name)[0]
         video_prefix = re.sub(r'[^a-zA-Z0-9]+', '_', video_stem).strip('_')
+        lower_stem = video_stem.lower()
+        video_view = "back" if ("back" in lower_stem or "rear" in lower_stem) else ("front" if "front" in lower_stem else "unknown")
+
         print("\n" + "─" * 70)
-        print(f"🎬  Video: {video_name} (prefix: {video_prefix})")
+        print(f"🎬  Video: {video_name} (prefix: {video_prefix}, view: {video_view})")
         print("─" * 70)
 
         env_ov = {
             "VIDEO_PATH": video_path,
             "VIDEO_PREFIX": video_prefix,
-            "FRAME_SKIP": os.environ.get("FRAME_SKIP", "4"),
+            "VIDEO_VIEW": video_view,
+            "FRAME_SKIP": os.environ.get("FRAME_SKIP", "2"),
             "HEADLESS": "1",
             "DISABLE_VIDEO_OUTPUT": "1",
         }
 
-        # 1) Object detection → per-video vehicle_positions.csv
         run_script(
             f"Object detection — {video_name}",
             "object_detection.py",
@@ -218,14 +230,12 @@ def main() -> None:
             env_overrides=env_ov,
         )
 
-        # Stash the per-video CSV before next video overwrites it
         per_csv = os.path.join(output_dir, "vehicle_positions.csv")
         stem_safe = os.path.splitext(video_name)[0].replace(" ", "_")
         tmp_csv = os.path.join(output_dir, f"vpos_{stem_safe}.csv")
         if ENABLE_OBJECT_DETECTION and os.path.exists(per_csv):
             shutil.copy2(per_csv, tmp_csv)
 
-        # 2) Crop vehicles from this video's frames
         run_script(
             f"Vehicle Cropping — {video_name}",
             "detected_photos_crop.py",
@@ -233,7 +243,6 @@ def main() -> None:
             env_overrides=env_ov,
         )
 
-    # Merge per-video position files into the global vehicle_positions.csv
     if ENABLE_OBJECT_DETECTION:
         tmp_files = sorted(glob.glob(os.path.join(output_dir, "vpos_*.csv")))
         if tmp_files:
@@ -271,70 +280,61 @@ def main() -> None:
     # PHASE 2 — Global: analysis on all accumulated crops
     # ─────────────────────────────────────────────────────────────────
 
-    # 3) Select BEST.jpg per vehicle
     run_script(
         "Best screenshot selection (BEST.jpg per vehicle)",
         "best_SS.py",
         enabled=ENABLE_BEST_SS,
     )
 
-    # 4) License plate detection (Crops plate from BEST.jpg)
     run_script(
         "License plate detection",
         "license_plate_detector.py",
         enabled=ENABLE_LICENSE_PLATE_DETECTOR,
     )
 
-    # 5) License plate reading on BEST_PLATE_CROP.jpg
     run_script(
         "License plate reading (automated OCR)",
         "plate_reader.py",
         enabled=ENABLE_PLATE_READING,
     )
 
-    # 6) Seatbelt detection on cropped Cars
     run_script(
         "Seatbelt detection",
-        "seatbelt_detection.py",
+        seatbelt_script,
         enabled=ENABLE_SEATBELT_DETECTION,
+        env_overrides={"SKIP_REAR_CARS": "1"},
     )
 
-    # 7) Helmet detection on cropped Bikes/Motorcycles
     run_script(
-        "Helmet detection",
-        "helmet_detection.py",
-        enabled=ENABLE_HELMET_DETECTION,
+        "Helmet & Overloading detection (single-pass)",
+        helmet_overload_script,
+        enabled=ENABLE_HELMET_AND_OVERLOADING,
     )
 
-    # 8) Optional: Red-light violation detection
     run_script(
         "Red light violation detection",
         "red_light.py",
         enabled=ENABLE_RED_LIGHT,
     )
 
-    # 9) Optional: Vehicle closeness analysis
     run_script(
         "Vehicle closeness detection",
         "vehicle_closeness.py",
         enabled=ENABLE_VEHICLE_CLOSENESS,
     )
 
-    # 10) Optional: Phone detection
     run_script(
         "Phone detection (image-based demo)",
         "phone_detection.py",
         enabled=ENABLE_PHONE_DETECTION,
     )
 
-    # 11) Consolidate all results into one master CSV
     run_script(
         "Consolidate Results",
         "consolidate_results.py",
         enabled=ENABLE_CONSOLIDATION,
     )
 
-    # 12) Launch Interactive Visualizer Dashboard
     run_script(
         "Interactive Visualizer Dashboard",
         "plate_visualizer.py",
@@ -365,5 +365,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-

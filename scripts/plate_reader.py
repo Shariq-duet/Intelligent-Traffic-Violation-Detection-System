@@ -1,11 +1,14 @@
 import os
-import sys
-import cv2
-import csv
 import re
-import logging
+import sys
+import csv
+import json
+import math
+import time
+import argparse
+import cv2
 import numpy as np
-from collections import Counter
+import paddleocr
 from paddleocr import PaddleOCR
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -13,335 +16,489 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-BASE_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/cropped_photos"))
-OUTPUT_CSV = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/master_violation_log.csv"))
-os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
+PROJECT_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, ".."))
+CROPPED_DIR = os.path.join(PROJECT_ROOT, "output", "cropped_photos")
+MASTER_CSV = os.path.join(PROJECT_ROOT, "output", "master_violation_log.csv")
+CACHE_JSON = os.path.join(PROJECT_ROOT, "output", "ocr_crop_cache.json")
 
-SAVE_DEBUG_IMAGES = False
-DEBUG_OUTPUT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "../output/debug_plates_check"))
-MIN_OCR_CONF = 0.55                  # Reject low-confidence OCR hallucinations
+MODEL_CANDIDATES = [
+    os.path.join(PROJECT_ROOT, "Models", "pak_plate_rec_infer"),
+    os.path.join(PROJECT_ROOT, "models", "pak_plate_rec_infer"),
+]
+GATE_CANDIDATES = [
+    os.path.join(PROJECT_ROOT, "Models", "legibility_gate.json"),
+    os.path.join(PROJECT_ROOT, "models", "legibility_gate.json"),
+]
 
-logging.getLogger("ppocr").setLevel(logging.ERROR)
-
-HEADER_NOISE_WORDS = {
-    "SINDH", "PUNJAB", "ISLAMABAD", "ICT", "KPK", "BALOCHISTAN",
-    "PAKISTAN", "GOVT", "GOVERNMENT", "APPLIED", "FOR", "AFR", "ETD"
-}
-
-
-# ==========================================
-# PAKISTANI / SINDH REGISTRATION LOGIC
-# ==========================================
-def is_valid_pakistani_plate(plate_text):
-    """
-    Validates Pakistani & Sindh series formats:
-      - Legacy / standard 4-wheelers: AAA-123, AA-1234 (e.g. APS121, JZ7855, BQP291)
-      - Sindh 2026 CNIC series 4-wheelers: AAAA-123 (e.g. AAKT921)
-      - Motorcycles & 3-wheelers: AAA-1234, AA-1234, AAA-123
-    """
-    if not plate_text:
-        return False
-    return bool(re.match(r"^[A-Z]{2,4}\d{1,4}$", plate_text))
+MAX_CROPS_PER_TRACK = 5
+MIN_PHYSICAL_WIDTH = 28
+MIN_PHYSICAL_HEIGHT = 12
+MIN_GENERALIZATION_CUTOFF = 0.45
 
 
-def apply_pakistan_correction(raw_text):
-    if not isinstance(raw_text, str) or not raw_text:
-        return ""
-
-    # Tokenize and drop provincial / non-registration header words
-    raw_tokens = re.findall(r"[A-Z0-9-]+", raw_text.upper())
-    cleaned_tokens = []
-    for tok in raw_tokens:
-        stripped = tok.strip("-")
-        if not stripped or stripped in HEADER_NOISE_WORDS:
+def find_custom_rec_model_dir() -> str:
+    for base in MODEL_CANDIDATES:
+        if not os.path.isdir(base):
             continue
-        cleaned_tokens.append(stripped)
+        if os.path.isfile(os.path.join(base, "inference.pdmodel")):
+            return base
+        for root, _, files in os.walk(base):
+            if "inference.pdmodel" in files:
+                return root
+    return ""
 
-    text = "".join(cleaned_tokens)
-    text = re.sub(r"[^A-Z0-9-]", "", text)
-    if not text:
-        return ""
 
-    # Remove accidental leading SINDH/ICT concatenation if glued to plate letters
-    for prefix in ("SINDH", "PUNJAB", "GOVT"):
-        if text.startswith(prefix) and len(text) > len(prefix) + 3:
-            text = text[len(prefix):]
+def load_frozen_gate() -> dict:
+    for p in GATE_CANDIDATES:
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                return json.load(f)
+    return {}
 
-    # Split Alpha / Numeric blocks
-    if "-" in text:
-        parts = [p for p in text.split("-") if p]
-        if len(parts) >= 2:
-            alpha_part = parts[0]
-            num_part = "".join(parts[1:])
-        else:
-            alpha_part, num_part = parts[0], ""
-    else:
-        # Handle leading digit-to-letter confusion (e.g. 8QP291 -> BQP291, 3VF591 -> BVF591)
-        if len(text) >= 4 and text[0] in ("8", "3", "0", "1", "5") and text[1].isalpha():
-            lead_map = {"8": "B", "3": "B", "0": "O", "1": "I", "5": "S"}
-            text = lead_map[text[0]] + text[1:]
 
-        match = re.search(r"\d", text)
-        if match:
-            idx = match.start()
-            alpha_part = text[:idx]
-            num_part = text[idx:]
-        else:
-            alpha_part, num_part = text, ""
+def find_en_dict_path() -> str:
+    pkg_dir = os.path.dirname(os.path.abspath(paddleocr.__file__))
+    for rel in [("ppocr", "utils", "en_dict.txt"), ("utils", "en_dict.txt")]:
+        cand = os.path.join(pkg_dir, *rel)
+        if os.path.isfile(cand):
+            return cand
+    for root, _, files in os.walk(pkg_dir):
+        if "en_dict.txt" in files:
+            return os.path.join(root, "en_dict.txt")
+    return ""
 
-    dict_to_letters = {
-        "0": "O", "1": "I", "2": "Z", "3": "B",
-        "4": "A", "5": "S", "6": "G", "7": "T", "8": "B"
+
+def init_ocr_engine(rec_dir: str) -> PaddleOCR:
+    dict_path = find_en_dict_path()
+    kwargs = {
+        "use_angle_cls": False,
+        "lang": "en",
+        "det": False,
+        "enable_mkldnn": True,
+        "cpu_threads": 4,
     }
-    dict_to_numbers = {
-        "O": "0", "Q": "0", "D": "0",
-        "I": "1", "L": "1",
-        "Z": "2",
-        "S": "5",
-        "G": "6",
-        "T": "7",
-        "B": "8"
-    }
-
-    new_alpha = "".join(dict_to_letters.get(c, c) for c in alpha_part if c.isalnum())
-    new_num = "".join(dict_to_numbers.get(c, c) for c in num_part if c.isalnum())
-
-    final_text = (new_alpha + new_num).replace("-", "")
-    return final_text if is_valid_pakistani_plate(final_text) else ""
-
-
-# ==========================================
-# IMAGE PREPROCESSING
-# ==========================================
-def build_ocr_variants(img):
-    """
-    Produces two clean high-resolution views for PaddleOCR:
-      1. 2.5x Lanczos upscaled BGR (preserves natural contrast)
-      2. 2.5x CLAHE luminance-equalized BGR (recovers shaded/dirty plates)
-    """
-    if img is None or img.size == 0:
-        return []
-    scale = 2.5
-    w = max(64, int(img.shape[1] * scale))
-    h = max(32, int(img.shape[0] * scale))
-    up = cv2.resize(img, (w, h), interpolation=cv2.INTER_LANCZOS4)
-
-    lab = cv2.cvtColor(up, cv2.COLOR_BGR2LAB)
-    l_ch, a_ch, b_ch = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
-    l_eq = clahe.apply(l_ch)
-    eq_bgr = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
-    return [up, eq_bgr]
-
-
-# ==========================================
-# VERSION-SAFE PADDLEOCR INITIALIZATION & TWO-LINE PARSER
-# ==========================================
-def init_paddle_ocr():
-    """
-    Initializes PaddleOCR with text detection enabled (det=True) across both
-    PaddleOCR 2.x and 3.x APIs so 2-line Pakistani plates are not squashed.
-    """
-    for kwargs in (
-        {"lang": "en", "det": True, "use_angle_cls": False, "show_log": False},
-        {"lang": "en", "use_doc_orientation_classify": False, "use_doc_unwarping": False, "use_textline_orientation": False},
-        {"lang": "en"},
-    ):
-        try:
-            return PaddleOCR(**kwargs)
-        except Exception:
-            continue
-    return PaddleOCR()
-
-
-def extract_sorted_lines(ocr, img):
-    """
-    Runs text detection + recognition and sorts boxes top-to-bottom (row clustering),
-    then left-to-right so two-line plates read [TOP LETTERS] + [BOTTOM DIGITS].
-    """
+    if rec_dir:
+        kwargs["rec_model_dir"] = rec_dir
+        if dict_path:
+            kwargs["rec_char_dict_path"] = dict_path
     try:
-        result = ocr.ocr(img, cls=False)
+        return PaddleOCR(show_log=False, **kwargs)
     except TypeError:
+        fb = {"use_angle_cls": False, "lang": "en", "det": False}
+        if rec_dir:
+            fb["rec_model_dir"] = rec_dir
+            if dict_path:
+                fb["rec_char_dict_path"] = dict_path
         try:
-            result = ocr.ocr(img)
-        except Exception:
-            result = ocr.predict(img)
+            return PaddleOCR(show_log=False, **fb)
+        except TypeError:
+            return PaddleOCR(**fb)
 
-    items = []  # (cx, cy, box_h, text, score)
-    if not result:
+
+def extract_text_and_conf(raw_result) -> tuple:
+    if not raw_result:
         return "", 0.0
-
-    # Handle PaddleOCR 3.x dict / OCRResult format
-    first = result[0] if isinstance(result, list) and len(result) > 0 else result
-    if isinstance(first, dict) or hasattr(first, "keys"):
-        texts = first.get("rec_texts", []) if isinstance(first, dict) else getattr(first, "rec_texts", [])
-        scores = first.get("rec_scores", []) if isinstance(first, dict) else getattr(first, "rec_scores", [])
-        polys = first.get("rec_polys", first.get("dt_polys", [])) if isinstance(first, dict) else getattr(first, "rec_polys", [])
-        for idx, txt in enumerate(texts):
-            sc = float(scores[idx]) if idx < len(scores) else 0.0
-            if idx < len(polys) and len(polys[idx]) >= 4:
-                pts = np.array(polys[idx], dtype=np.float32)
-                cx = float(np.mean(pts[:, 0]))
-                cy = float(np.mean(pts[:, 1]))
-                bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    stack = [raw_result]
+    best_txt, best_cf = "", 0.0
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (list, tuple)):
+            if len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], (int, float)):
+                txt = re.sub(r"[^A-Z0-9]", "", item[0].upper())
+                cf = float(item[1])
+                if txt and cf >= best_cf:
+                    best_txt, best_cf = txt, cf
             else:
-                cx, cy, bh = float(idx * 50), 0.0, 20.0
-            items.append((cx, cy, max(1.0, bh), str(txt), sc))
+                stack.extend(item)
+        elif isinstance(item, dict):
+            for t, s in zip(item.get("rec_texts") or [], item.get("rec_scores") or []):
+                txt = re.sub(r"[^A-Z0-9]", "", str(t).upper())
+                cf = float(s)
+                if txt and cf >= best_cf:
+                    best_txt, best_cf = txt, cf
+    return best_txt, best_cf
+
+
+def is_valid_pakistani_plate(text: str) -> bool:
+    if not text or len(text) < 4 or len(text) > 8:
+        return False
+    if re.match(r"^[A-Z]{1,4}\d{1,4}$", text):
+        return True
+    if re.match(r"^[A-Z]\d{7}$", text):
+        return True
+    if re.match(r"^[A-Z]{2}\d{5,6}$", text):
+        return True
+    return False
+
+
+def compute_crop_quality(img: np.ndarray) -> dict:
+    if img is None or img.size == 0:
+        return {"w": 0, "h": 0, "tenengrad": 0.0, "norm_lap": 0.0, "contrast": 0.0}
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    mean_val = float(np.mean(gray)) + 15.0
+
+    smooth = cv2.GaussianBlur(gray, (3, 3), 0.8)
+    lap_var = float(cv2.Laplacian(smooth, cv2.CV_32F, ksize=3).var())
+    norm_lap = (lap_var / (mean_val ** 2)) * 1000.0
+
+    gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
+    tenengrad = float(np.mean(gx * gx + gy * gy)) / mean_val
+
+    p10, p90 = np.percentile(smooth, [10, 90])
+    contrast = float(p90 - p10) / mean_val
+
+    return {
+        "w": int(w),
+        "h": int(h),
+        "tenengrad": float(tenengrad),
+        "norm_lap": float(norm_lap),
+        "contrast": float(contrast),
+    }
+
+
+def stitch_two_line_plate(img: np.ndarray) -> np.ndarray:
+    hh, ww = img.shape[:2]
+    top_h = img[:int(hh * 0.55), :]
+    bot_h = img[int(hh * 0.45):, :]
+    th = max(top_h.shape[0], bot_h.shape[0])
+    top_r = cv2.resize(top_h, (max(1, int(ww * th / top_h.shape[0])), th))
+    bot_r = cv2.resize(bot_h, (max(1, int(ww * th / bot_h.shape[0])), th))
+    return np.hstack([top_r, bot_r])
+
+
+def recognize_crop(ocr: PaddleOCR, img: np.ndarray, category: str) -> tuple:
+    if img is None or img.size == 0:
+        return "", 0.0
+    hh, ww = img.shape[:2]
+    if hh < 10 or ww < 16:
+        return "", 0.0
+
+    aspect = hh / float(ww)
+    is_rickshaw = "rickshaw" in category.lower()
+    check_two_line = (aspect >= 0.56) or (is_rickshaw and aspect >= 0.48)
+
+    views = [stitch_two_line_plate(img), img] if (check_two_line and hh >= 16 and ww >= 16) else [img]
+    best_valid = ("", 0.0)
+    best_raw = ("", 0.0)
+
+    for v in views:
+        res = ocr.ocr(v, det=False, cls=False)
+        txt, cf = extract_text_and_conf(res)
+        if txt and cf > best_raw[1]:
+            best_raw = (txt, cf)
+        if is_valid_pakistani_plate(txt) and cf > best_valid[1]:
+            best_valid = (txt, cf)
+            if cf >= 0.92:
+                return best_valid
+
+    if not best_valid[0] and ww >= 30 and hh >= 15:
+        rot_img = cv2.rotate(img, cv2.ROTATE_180)
+        rot_views = [stitch_two_line_plate(rot_img)] if check_two_line else [rot_img]
+        for v in rot_views:
+            res = ocr.ocr(v, det=False, cls=False)
+            txt, cf = extract_text_and_conf(res)
+            if is_valid_pakistani_plate(txt) and cf > best_valid[1]:
+                best_valid = (txt, cf)
+
+    return best_valid if best_valid[0] else best_raw
+
+
+def collect_track_plate_crops(folder_path: str) -> list:
+    files = sorted(os.listdir(folder_path))
+    manual = [f for f in files if f == "MANUAL_PLATE_CROP.jpg"]
+    best = [f for f in files if f == "BEST_PLATE_CROP.jpg"]
+    cands = [
+        f for f in files
+        if f.lower().endswith((".jpg", ".jpeg", ".png"))
+        and "plate" in f.lower()
+        and f not in manual
+        and f not in best
+    ]
+    ordered = (manual + best + cands)[:MAX_CROPS_PER_TRACK]
+    return [os.path.join(folder_path, f) for f in ordered]
+
+
+def load_existing_master_rows() -> tuple:
+    default_cols = [
+        "Vehicle_ID", "Category", "Plate_Number", "Plate_Confidence",
+        "Helmet_Status", "Seatbelt_Status", "Phone_Status", "Plate_Image_Path",
+        "Overloading_Status", "Tinted_Status"
+    ]
+    existing_map = {}
+    if not os.path.exists(MASTER_CSV):
+        return default_cols, existing_map
+    with open(MASTER_CSV, "r", newline="", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f)
+        cols = list(reader.fieldnames or default_cols)
+        for c in default_cols:
+            if c not in cols:
+                cols.append(c)
+        for row in reader:
+            key = (str(row.get("Category", "")).strip(), str(row.get("Vehicle_ID", "")).strip())
+            existing_map[key] = dict(row)
+    return cols, existing_map
+
+
+def consensus_select_plate_and_crop(cands: list, gate_cfg: dict) -> tuple:
+    """Combines learned pairwise crop ranking with multi-frame consensus voting across sibling crops."""
+    if not cands:
+        return "", 0.0, {}
+
+    ranker = gate_cfg.get("crop_ranker")
+    if ranker:
+        mu = np.array(ranker["mu"], dtype=np.float64)
+        sigma = np.array(ranker["sigma"], dtype=np.float64)
+        weights = np.array(ranker["weights"], dtype=np.float64)
+        for c in cands:
+            q = c["qual"]
+            vec = np.array([
+                math.log(max(1.0, q["w"])),
+                math.log(max(1.0, q["h"])),
+                math.log1p(max(0.0, q["tenengrad"])),
+                math.log1p(max(0.0, q["norm_lap"])),
+                max(0.0, q["contrast"]),
+                float(c["conf"]),
+                1.0 if c["valid_fmt"] else 0.0,
+                1.0 if c["name"] == "BEST_PLATE_CROP.jpg" else 0.0,
+            ], dtype=np.float64)
+            c["rank_score"] = float(((vec - mu) / sigma) @ weights)
     else:
-        # Handle PaddleOCR 2.x nested [[[box_pts, (text, score)], ...]]
-        lines = first if (isinstance(first, list) and len(first) > 0 and isinstance(first[0], list)) else result
-        for entry in lines:
-            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
-                continue
-            box_pts, rec = entry[0], entry[1]
-            if not isinstance(rec, (list, tuple)) or len(rec) < 2:
-                continue
-            txt, sc = str(rec[0]), float(rec[1])
-            pts = np.array(box_pts, dtype=np.float32)
-            cx = float(np.mean(pts[:, 0]))
-            cy = float(np.mean(pts[:, 1]))
-            bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
-            items.append((cx, cy, max(1.0, bh), txt, sc))
+        for c in cands:
+            c["rank_score"] = (1.5 if c["valid_fmt"] else 0.0) + math.log1p(c["qual"]["tenengrad"]) + float(c["conf"])
 
-    if not items:
-        return "", 0.0
+    ranked = sorted(cands, key=lambda x: x["rank_score"], reverse=True)
+    top_crop = ranked[0]
 
-    # Cluster into top/bottom rows based on vertical center proximity
-    median_h = float(np.median([it[2] for it in items]))
-    row_tol = max(10.0, median_h * 0.55)
-    items.sort(key=lambda x: x[1])
+    valid_cands = [c for c in ranked if c["txt"] and c["valid_fmt"]]
+    if not valid_cands:
+        return "", 0.0, top_crop
 
-    rows = []
-    for it in items:
-        placed = False
-        for row in rows:
-            row_cy = float(np.mean([r[1] for r in row]))
-            if abs(it[1] - row_cy) <= row_tol:
-                row.append(it)
-                placed = True
-                break
-        if not placed:
-            rows.append([it])
+    # Convert rank scores into bounded softmax quality weights so sharper/clearer crops dominate voting
+    max_rs = max(c["rank_score"] for c in valid_cands)
+    votes = {}
+    plate_best_crop = {}
+    plate_support_count = {}
 
-    rows.sort(key=lambda r: float(np.mean([x[1] for x in r])))
-    ordered_texts = []
-    valid_scores = []
-    for row in rows:
-        row.sort(key=lambda x: x[0])
-        for _, _, _, txt, sc in row:
-            tok_clean = re.sub(r"[^A-Z0-9]", "", txt.upper())
-            if tok_clean in HEADER_NOISE_WORDS:
-                continue
-            ordered_texts.append(txt)
-            valid_scores.append(sc)
+    for c in valid_cands:
+        q_weight = math.exp(max(-12.0, min(0.0, c["rank_score"] - max_rs)))
+        txt = c["txt"]
+        votes[txt] = votes.get(txt, 0.0) + (q_weight * float(c["conf"]))
+        plate_support_count[txt] = plate_support_count.get(txt, 0) + 1
+        if txt not in plate_best_crop or c["rank_score"] > plate_best_crop[txt]["rank_score"]:
+            plate_best_crop[txt] = c
 
-    if not ordered_texts:
-        return "", 0.0
+    winner_plate = max(votes.items(), key=lambda kv: (kv[1], plate_best_crop[kv[0]]["conf"]))[0]
 
-    mean_score = float(np.mean(valid_scores)) if valid_scores else 0.0
-    return " ".join(ordered_texts), mean_score
+    # Anchor protection: keep top-ranked crop's plate unless an alternative has >=2 supporting crops
+    if top_crop["valid_fmt"] and top_crop["txt"] != winner_plate and plate_support_count.get(winner_plate, 0) < 2:
+        winner_plate = top_crop["txt"]
+
+    chosen_crop = plate_best_crop[winner_plate]
+    winner_conf = max(c["conf"] for c in valid_cands if c["txt"] == winner_plate)
+    return winner_plate, float(winner_conf), chosen_crop
 
 
-def save_verification_image(img, text, v_id):
-    if not SAVE_DEBUG_IMAGES or img is None:
-        return
-    os.makedirs(DEBUG_OUTPUT_DIR, exist_ok=True)
-    safe_text = re.sub(r"[^\w\-]", "", text) or "Unknown"
-    cv2.imwrite(os.path.join(DEBUG_OUTPUT_DIR, f"{safe_text}_{v_id}.jpg"), img)
+def evaluate_legibility(chosen_crop: dict, winner_plate: str, winner_conf: float, all_cands: list, category: str, gate_cfg: dict) -> tuple:
+    """Evaluates standalone legibility probability using frozen Models/legibility_gate.json with generalization guards."""
+    if not chosen_crop or not winner_plate or not is_valid_pakistani_plate(winner_plate):
+        return False, 0.0
+
+    q = chosen_crop["qual"]
+    if q["w"] < MIN_PHYSICAL_WIDTH or q["h"] < MIN_PHYSICAL_HEIGHT:
+        return False, 0.0
+
+    lg = gate_cfg.get("legibility_gate")
+    if not lg:
+        return (winner_conf >= 0.65), float(winner_conf)
+
+    mu = np.array(lg["mu"], dtype=np.float64)
+    sigma = np.array(lg["sigma"], dtype=np.float64)
+    weights = np.array(lg["weights"], dtype=np.float64)
+    bias = float(lg["bias"])
+    cutoffs = lg.get("cutoffs", {})
+
+    agree = sum(1 for x in all_cands if x.get("txt") and x["txt"] == winner_plate) / float(max(1, len(all_cands)))
+
+    vec = np.array([
+        math.log(max(1.0, q["w"])),
+        math.log(max(1.0, q["h"])),
+        math.log1p(max(0.0, q["tenengrad"])),
+        math.log1p(max(0.0, q["norm_lap"])),
+        max(0.0, q["contrast"]),
+        float(winner_conf),
+        float(agree),
+        1.0 if "bike" in category.lower() else 0.0,
+        1.0 if "rickshaw" in category.lower() else 0.0,
+    ], dtype=np.float64)
+
+    fv = (vec - mu) / sigma
+    logit = float(np.clip(fv @ weights + bias, -30.0, 30.0))
+    prob = 1.0 / (1.0 + math.exp(-logit))
+
+    cat_low = category.lower()
+    if "bike" in cat_low:
+        raw_th = float(cutoffs.get("Bikes_Motorcycles", cutoffs.get("default", 0.50)))
+    elif "rickshaw" in cat_low:
+        raw_th = float(cutoffs.get("Rickshaws", cutoffs.get("default", 0.50)))
+    else:
+        raw_th = float(cutoffs.get("Cars", cutoffs.get("default", 0.50)))
+
+    # Generalization floor prevents small-sample calibration floors (e.g. 0.25) from admitting blurry plates on unseen videos
+    effective_th = max(MIN_GENERALIZATION_CUTOFF, raw_th) if raw_th < 0.35 else raw_th
+    return (prob >= effective_th), prob
+
+
+def fmt_eta(seconds: float) -> str:
+    s = max(0, int(seconds))
+    m, sec = divmod(s, 60)
+    return f"{m}m {sec:02d}s" if m > 0 else f"{sec}s"
 
 
 def main():
-    print("Starting Multi-Crop Two-Line Plate Reading (PaddleOCR det=True)...")
-    print(f"Reading from: {BASE_DIR}")
-    print(f"Saving to   : {OUTPUT_CSV}")
+    parser = argparse.ArgumentParser(description="Standalone Generalizable Karachi License Plate Reader")
+    parser.add_argument("--no-cache", action="store_true", help="Ignore ocr_crop_cache.json and re-run PaddleOCR on all crops")
+    args = parser.parse_args()
 
-    ocr = init_paddle_ocr()
+    if not os.path.isdir(CROPPED_DIR):
+        print(f"[ERROR] Cropped photos directory not found: {CROPPED_DIR}", flush=True)
+        sys.exit(1)
 
-    headers = [
-        "Vehicle_ID", "Category", "Plate_Number", "Plate_Confidence",
-        "Helmet_Status", "Seatbelt_Status", "Phone_Status", "Plate_Image_Path"
-    ]
+    gate_cfg = load_frozen_gate()
+    if gate_cfg:
+        cutoffs = gate_cfg.get("legibility_gate", {}).get("cutoffs", {})
+        print(f"Loaded frozen legibility gate (reviewed={gate_cfg.get('reviewed_samples')} tracks) | Raw cutoffs: {cutoffs}", flush=True)
+    else:
+        print("[WARN] Models/legibility_gate.json not found; using default confidence fallback.", flush=True)
 
-    with open(OUTPUT_CSV, mode="w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(headers)
-        total_read = 0
+    cache = {}
+    if not args.no_cache and os.path.isfile(CACHE_JSON):
+        try:
+            with open(CACHE_JSON, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            print(f"Loaded {len(cache)} cached crop OCR entries.", flush=True)
+        except Exception:
+            cache = {}
 
-        for category in sorted(os.listdir(BASE_DIR)):
-            cat_path = os.path.join(BASE_DIR, category)
-            if not os.path.isdir(cat_path):
-                continue
+    ocr = None
+    rec_dir = find_custom_rec_model_dir()
+    fieldnames, existing_map = load_existing_master_rows()
 
-            print(f"\n--- Category: {category} ---")
+    preferred_order = ["Cars", "Rickshaws", "Auto_Rickshaws", "Bikes_Motorcycles", "Unknown"]
+    all_cats = [c for c in os.listdir(CROPPED_DIR) if os.path.isdir(os.path.join(CROPPED_DIR, c))]
+    categories = sorted(all_cats, key=lambda c: (preferred_order.index(c) if c in preferred_order else 99, c))
 
-            for vehicle_id in sorted(os.listdir(cat_path)):
-                vehicle_path = os.path.join(cat_path, vehicle_id)
-                if not os.path.isdir(vehicle_path):
-                    continue
+    cache_dirty = False
+    new_ocr_calls = 0
+    cat_summary = {}
+    t_start = time.time()
 
-                # Gather BEST_PLATE_CROP.jpg + PLATE_CAND_2/3.jpg
-                cand_files = []
-                primary_crop = os.path.join(vehicle_path, "BEST_PLATE_CROP.jpg")
-                if os.path.exists(primary_crop):
-                    cand_files.append(primary_crop)
-                for fn in sorted(os.listdir(vehicle_path)):
-                    if fn.startswith("PLATE_CAND_") and fn.lower().endswith((".jpg", ".png", ".jpeg")):
-                        cand_files.append(os.path.join(vehicle_path, fn))
+    for cat in categories:
+        cat_dir = os.path.join(CROPPED_DIR, cat)
+        folders = sorted([f for f in os.listdir(cat_dir) if os.path.isdir(os.path.join(cat_dir, f))])
+        n_folders = len(folders)
+        if n_folders == 0:
+            continue
 
-                plate_text = "Unknown"
-                plate_conf = "0.00"
-                chosen_crop_path = primary_crop if os.path.exists(primary_crop) else ""
+        print(f"\n▶ Reading {cat} ({n_folders} tracks)...", flush=True)
+        st_cat = {"total": 0, "accepted": 0, "rejected": 0}
+        cat_t0 = time.time()
 
-                if cand_files:
-                    vote_weights = Counter()
-                    best_conf_by_plate = {}
-                    best_path_by_plate = {}
-                    best_vis_by_plate = {}
+        for idx, folder in enumerate(folders, 1):
+            st_cat["total"] += 1
+            folder_path = os.path.join(cat_dir, folder)
+            crop_paths = collect_track_plate_crops(folder_path)
 
-                    for cpath in cand_files:
-                        img = cv2.imread(cpath)
-                        if img is None:
-                            continue
-                        for variant in build_ocr_variants(img):
-                            try:
-                                raw_text, sc = extract_sorted_lines(ocr, variant)
-                                final_text = apply_pakistan_correction(raw_text)
-                                if final_text and sc >= MIN_OCR_CONF:
-                                    vote_weights[final_text] += sc
-                                    if sc > best_conf_by_plate.get(final_text, -1.0):
-                                        best_conf_by_plate[final_text] = sc
-                                        best_path_by_plate[final_text] = cpath
-                                        best_vis_by_plate[final_text] = variant
-                            except Exception:
-                                continue
-
-                    if vote_weights:
-                        winner_plate = vote_weights.most_common(1)[0][0]
-                        winner_conf = best_conf_by_plate[winner_plate]
-                        chosen_crop_path = best_path_by_plate[winner_plate]
-                        plate_text = winner_plate
-                        plate_conf = f"{winner_conf:.2f}"
-                        total_read += 1
-                        print(f"  [OK] {vehicle_id}: {plate_text} (Conf: {plate_conf})")
-                        save_verification_image(best_vis_by_plate[winner_plate], plate_text, vehicle_id)
-                    else:
-                        print(f"  [--] {vehicle_id}: Unreadable or below {MIN_OCR_CONF:.2f} confidence threshold")
+            cands = []
+            for cp in crop_paths:
+                st = os.stat(cp)
+                rel_key = os.path.relpath(cp, PROJECT_ROOT).replace("\\", "/")
+                sig = f"{int(st.st_mtime)}_{st.st_size}"
+                cached = cache.get(rel_key)
+                if cached and cached.get("sig") == sig:
+                    qual = cached["qual"]
+                    txt = re.sub(r"[^A-Z0-9]", "", str(cached.get("txt", "")).upper())
+                    cf = float(cached.get("conf", 0.0))
                 else:
-                    print(f"  [..] {vehicle_id}: No plate crop.")
+                    if ocr is None:
+                        print(f"Initializing PaddleOCR ({rec_dir or 'default weights'}) for uncached crops...", flush=True)
+                        ocr = init_ocr_engine(rec_dir)
+                    img = cv2.imread(cp)
+                    qual = compute_crop_quality(img)
+                    txt, cf = recognize_crop(ocr, img, cat)
+                    cache[rel_key] = {"sig": sig, "qual": qual, "txt": txt, "conf": cf}
+                    cache_dirty = True
+                    new_ocr_calls += 1
 
-                writer.writerow([
-                    vehicle_id, category, plate_text, plate_conf,
-                    "Pending", "Pending", "Pending", chosen_crop_path
-                ])
+                cands.append({
+                    "name": os.path.basename(cp),
+                    "path": cp,
+                    "qual": qual,
+                    "txt": txt,
+                    "conf": cf,
+                    "valid_fmt": is_valid_pakistani_plate(txt),
+                })
 
-    print("\n" + "=" * 54)
-    print(f"MASTER CSV CREATED: {OUTPUT_CSV}")
-    print(f"Total Valid Plates Read: {total_read}")
-    print("=" * 54)
+            winner_plate, winner_conf, chosen_crop = consensus_select_plate_and_crop(cands, gate_cfg)
+            is_legible, leg_prob = evaluate_legibility(chosen_crop, winner_plate, winner_conf, cands, cat, gate_cfg)
+
+            row = existing_map.get((cat, folder), {
+                "Vehicle_ID": folder,
+                "Category": cat,
+                "Helmet_Status": "N/A",
+                "Seatbelt_Status": "N/A",
+                "Phone_Status": "N/A",
+                "Overloading_Status": "N/A",
+            })
+            row["Vehicle_ID"] = folder
+            row["Category"] = cat
+            row["Plate_Image_Path"] = chosen_crop.get("path", "") if chosen_crop else ""
+
+            if is_legible and winner_plate:
+                row["Plate_Number"] = winner_plate
+                row["Plate_Confidence"] = f"{winner_conf:.4f}"
+                st_cat["accepted"] += 1
+            else:
+                row["Plate_Number"] = "Unknown"
+                row["Plate_Confidence"] = f"{winner_conf:.4f}"
+                st_cat["rejected"] += 1
+
+            existing_map[(cat, folder)] = row
+
+            if idx % 100 == 0 or idx == n_folders:
+                elapsed = max(0.01, time.time() - cat_t0)
+                rate = idx / elapsed
+                eta = (n_folders - idx) / max(0.01, rate)
+                print(
+                    f"  [{cat:<17}] {idx:>4}/{n_folders:<4} | Readable: {st_cat['accepted']:>3} | "
+                    f"{rate:>5.1f} tracks/s | ETA: {fmt_eta(eta)}",
+                    flush=True,
+                )
+
+        cat_summary[cat] = st_cat
+
+    if cache_dirty:
+        os.makedirs(os.path.dirname(CACHE_JSON), exist_ok=True)
+        with open(CACHE_JSON, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+
+    os.makedirs(os.path.dirname(MASTER_CSV), exist_ok=True)
+    with open(MASTER_CSV, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for key in sorted(existing_map.keys()):
+            r = existing_map[key]
+            for col in fieldnames:
+                r.setdefault(col, "")
+            writer.writerow({col: r[col] for col in fieldnames})
+
+    print("\n" + "=" * 72, flush=True)
+    print(f"PRODUCTION PLATE READING COMPLETE ({fmt_eta(time.time() - t_start)} | {new_ocr_calls} new crops decoded)", flush=True)
+    for cat, st in sorted(cat_summary.items()):
+        print(f"  [{cat:<18}] Total: {st['total']:>4} | Forwarded Readable: {st['accepted']:>4} | Held Back Unreadable: {st['rejected']:>4}", flush=True)
+    print("=" * 72, flush=True)
 
 
 if __name__ == "__main__":

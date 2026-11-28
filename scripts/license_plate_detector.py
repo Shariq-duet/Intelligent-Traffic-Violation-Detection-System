@@ -27,16 +27,15 @@ LPD_CANDIDATES = [
 ]
 LPD_MODEL_PATH = next((p for p in LPD_CANDIDATES if os.path.exists(p)), LPD_CANDIDATES[0])
 
-CONFIDENCE_THRESHOLD = 0.35
-TOP_K_CROPS = 3                      # Save top 3 sharpest/largest candidate crops for multi-frame OCR voting
-MIN_PLATE_WIDTH_PX = 28              # Ignore tiny distant plates too small for character recognition
-MIN_PLATE_HEIGHT_PX = 12
-TARGET_BOX_MARGIN_RATIO = 0.08       # Allow slight margin around target vehicle's unpadded box
-EXCLUDED_VIDEO_TAGS = ("back", "rear")
+CONFIDENCE_THRESHOLD = 0.32
+TOP_K_CROPS = 5                      # Save top 5 sharpest/largest candidate crops for multi-frame OCR voting
+MIN_PLATE_WIDTH_PX = 24              # Allow compact motorcycle rear plates while rejecting tiny noise
+MIN_PLATE_HEIGHT_PX = 11
+TARGET_BOX_MARGIN_RATIO = 0.10       # Margin around target vehicle's unpadded box
 
 
 def parse_numeric_track_id(vehicle_id):
-    match = re.search(r"(\d+)$", str(vehicle_id))
+    match = re.search(r"(\d+)(?:_[a-z]+)?$", str(vehicle_id).lower())
     return int(match.group(1)) if match else None
 
 
@@ -53,14 +52,10 @@ def compute_sharpness(img_bgr):
 
 
 def score_plate_candidate(conf, plate_crop):
-    """
-    Combines detector confidence, pixel area (readability), and Laplacian sharpness
-    so close-up crisp frames beat distant blurry frames with slightly higher raw conf.
-    """
     h, w = plate_crop.shape[:2]
     area = float(w * h)
     sharpness = compute_sharpness(plate_crop)
-    size_factor = min(2.2, max(0.5, math.sqrt(area) / 48.0))
+    size_factor = min(2.4, max(0.55, math.sqrt(area) / 44.0))
     sharp_factor = min(1.5, max(0.75, math.log1p(sharpness) / 5.2))
     return conf * size_factor * sharp_factor
 
@@ -68,7 +63,7 @@ def score_plate_candidate(conf, plate_crop):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    print("Starting Target-Aware Multi-Crop License Plate Extraction...")
+    print("Starting Target-Aware Multi-Crop License Plate Extraction (Front + Rear Tracks)...")
     if not os.path.exists(LPD_MODEL_PATH):
         print(f"Error: Plate detector weights not found at {LPD_MODEL_PATH}")
         return
@@ -128,16 +123,12 @@ def main():
             if not os.path.isdir(vehicle_path):
                 continue
 
-            # Clean stale candidate crops from prior runs
             for old_fn in os.listdir(vehicle_path):
                 if old_fn == "BEST_PLATE_CROP.jpg" or old_fn.startswith("PLATE_CAND_"):
                     try:
                         os.remove(os.path.join(vehicle_path, old_fn))
                     except OSError:
                         pass
-
-            if any(tag in vehicle_id.lower() for tag in EXCLUDED_VIDEO_TAGS):
-                continue
 
             total_vehicles += 1
             target_tid = parse_numeric_track_id(vehicle_id)
@@ -164,7 +155,6 @@ def main():
                 frame_idx = parse_frame_idx(img_file)
                 meta = crop_meta.get((vehicle_id, img_file))
 
-                # Unpadded target vehicle box inside the padded crop
                 if meta is not None:
                     orig_w = max(1, meta["orig_x2"] - meta["orig_x1"])
                     orig_h = max(1, meta["orig_y2"] - meta["orig_y1"])
@@ -177,8 +167,8 @@ def main():
                     target_abs_cx = 0.5 * (meta["orig_x1"] + meta["orig_x2"])
                     target_abs_cy = 0.5 * (meta["orig_y1"] + meta["orig_y2"])
                 else:
-                    tx1, ty1 = int(w * 0.08), int(h * 0.12)
-                    tx2, ty2 = int(w * 0.92), int(h * 0.96)
+                    tx1, ty1 = int(w * 0.05), int(h * 0.08)
+                    tx2, ty2 = int(w * 0.95), int(h * 0.98)
                     target_abs_cx, target_abs_cy = None, None
 
                 results = model.predict(frame_img, conf=CONFIDENCE_THRESHOLD, verbose=False)
@@ -195,11 +185,9 @@ def main():
                         if bw < MIN_PLATE_WIDTH_PX or bh < MIN_PLATE_HEIGHT_PX:
                             continue
 
-                        # 1. Plate center must lie inside THIS vehicle's unpadded box (allows front/rear bumpers!)
                         if not (tx1 <= bcx <= tx2 and ty1 <= bcy <= ty2):
                             continue
 
-                        # 2. Reject plates belonging to a closer neighbor/trailing vehicle in padded overlap
                         is_neighbor_plate = False
                         if meta is not None and frame_idx is not None and frame_idx in vehicles_by_frame and target_abs_cx is not None:
                             abs_px = meta["crop_x1"] + bcx
@@ -216,9 +204,8 @@ def main():
                         if is_neighbor_plate:
                             continue
 
-                        # Asymmetric padding so edge characters & two-line bottom digits are never clipped
-                        pad_x = max(6, int(bw * 0.12))
-                        pad_y = max(5, int(bh * 0.10))
+                        pad_x = max(6, int(bw * 0.14))
+                        pad_y = max(5, int(bh * 0.12))
                         cx1 = max(0, int(bx1) - pad_x)
                         cy1 = max(0, int(by1) - pad_y)
                         cx2 = min(w, int(bx2) + pad_x)
@@ -233,7 +220,6 @@ def main():
 
             if candidates:
                 candidates.sort(key=lambda x: x[0], reverse=True)
-                # Keep distinct frames up to TOP_K_CROPS
                 selected = []
                 used_frames = set()
                 for q_score, conf, img_file, crop in candidates:
